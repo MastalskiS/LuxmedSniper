@@ -152,7 +152,7 @@ class LuxMedSniper:
                 cf = yaml.safe_load(stream)
                 config = merge(config, cf)
 
-        logger.debug("Configuration: {}", config)
+        logger.debug("Loaded configuration sections: {}", sorted(config.keys()))
 
         return config
 
@@ -276,7 +276,7 @@ class LuxMedSniper:
             json=json_data,
             headers={"Content-Type": "application/json"},
         )
-        logger.debug("Login response: {}.\nLogin cookies: {}", response.text, response.cookies)
+        logger.debug("Login response status: {}", response.status_code)
         if response.status_code != requests.codes["ok"]:
             err_msg = f"Unexpected response {response.status_code}, cannot log in"
             raise LuxmedSniperError(err_msg)
@@ -493,14 +493,25 @@ def setup_logging() -> None:
 
             logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
 
-    logging.basicConfig(handlers=[InterceptHandler()], level=0, force=True)
+    log_level = os.environ.get("LOGURU_LEVEL", "INFO").upper()
+    file_log_level = os.environ.get("LOGURU_FILE_LEVEL", log_level).upper()
+
+    logging.basicConfig(handlers=[InterceptHandler()], level=logging.INFO, force=True)
     requests_log = logging.getLogger("urllib3")
-    requests_log.setLevel(logging.DEBUG)
+    requests_log.setLevel(logging.WARNING)
     requests_log.propagate = True
 
     handlers = [
-        dict(sink=sys.stdout, level=os.environ.get("LOGURU_LEVEL", "INFO")),
-        dict(sink="debug.log", format="{time} - {message}", serialize=True, rotation="1 week"),
+        dict(sink=sys.stdout, level=log_level, diagnose=False),
+        dict(
+            sink="debug.log",
+            level=file_log_level,
+            format="{time} - {message}",
+            serialize=True,
+            rotation="1 week",
+            retention="14 days",
+            diagnose=False,
+        ),
     ]
     logger.configure(handlers=handlers)
 

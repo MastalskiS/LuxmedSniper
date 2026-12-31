@@ -1,9 +1,18 @@
-version: '3'
-
 services:
   luxmedsniper:
     build:
       context: .
       dockerfile: ./Dockerfile
     container_name: luxmedsniper
-    restart: always
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./luxmed_sniper.yaml:/config/luxmed_sniper.yaml:ro
+      - ./data:/data
+    command: ["-c", "/config/luxmed_sniper.yaml", "-d", "1800"]
