@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import random
 import subprocess
 import sys
 import time
@@ -23,6 +24,8 @@ import schedule
 import yaml
 from loguru import logger
 from pydantic import BaseModel, Field, model_validator
+
+WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 
 
 class DoctorLocator(BaseModel):
@@ -106,13 +109,6 @@ class Luxmed(BaseModel):
         return data
 
 
-class LuxmedSniper(BaseModel):
-    doctor_locators: list[DoctorLocator]
-    lookup_time_days: int
-    facilities_ids: list[int]
-    notification_provider: list[str]
-
-
 class LuxMedSniper:
     LUXMED_LOGIN_URL = 'https://portalpacjenta.luxmed.pl/PatientPortal/Account/LogIn'
     NEW_PORTAL_RESERVATION_URL = 'https://portalpacjenta.luxmed.pl/PatientPortal/NewPortal/terms/index'
@@ -122,7 +118,11 @@ class LuxMedSniper:
     DICTIONARY_SERVICES_URL = f'{DICTIONARY_URL}/serviceVariantsGroups'
     DICTIONARY_FACILITIES_AND_DOCTORS = f'{DICTIONARY_URL}/facilitiesAndDoctors'
 
-    def __init__(self, configuration_files: typing.Iterable[str] = tuple("luxmedSniper.yaml")):
+    DEFAULT_TIMEOUT = 30
+    MAX_RETRIES = 3
+    BACKOFF_BASE_SECONDS = 5.0
+
+    def __init__(self, configuration_files: typing.Iterable[str] = ("luxmed_sniper.yaml",)):
         logger.info("LuxMedSniper logger initialized")
 
         self.config = LuxMedSniper._load_configuration(configuration_files)
@@ -172,7 +172,9 @@ class LuxMedSniper:
             pushover_api_token = self.config["pushover"]["api_token"]
 
             def pushover_callback(doctor_locator: DoctorLocator, appointment: Appointment) -> None:
-                message = self.config["pushover"]["message_template"].format(**appointment.__dict__)
+                message = self._format_message(
+                    self.config["pushover"]["message_template"], doctor_locator, appointment
+                )
                 data = {
                     "token": pushover_api_token,
                     "user": pushover_user_key,
@@ -193,7 +195,7 @@ class LuxMedSniper:
             notification_providers.append(
                 lambda doctor_locator, appointment: client.chat_postMessage(
                     channel=channel,
-                    text=self.config["slack"]["message_template"].format(vars(appointment)),
+                    text=self._format_message(self.config["slack"]["message_template"], doctor_locator, appointment),
                 ),
             )
         if "pushbullet" in providers:
@@ -204,17 +206,20 @@ class LuxMedSniper:
             notification_providers.append(
                 lambda doctor_locator, appointment: pb.push_note(
                     title=self.config["pushbullet"]["title"],
-                    body=self.config["pushbullet"]["message_template"].format_map(vars(appointment)),
+                    body=self._format_message(
+                        self.config["pushbullet"]["message_template"], doctor_locator, appointment
+                    ),
                 ),
             )
         if "ntfy" in providers:
-            def ntfy_callback(doctor_locator, appointment):
-                requests.post(
+            def ntfy_callback(doctor_locator: DoctorLocator, appointment: Appointment) -> None:
+                response = requests.post(
                     f"https://ntfy.sh/{self.config['ntfy']['topic']}",
-                    data=self.config["ntfy"]["message_template"].format_map(vars(appointment)),
+                    data=self._format_message(self.config["ntfy"]["message_template"], doctor_locator, appointment),
                     headers={"Tags": "hospital,pill,syringe", "Title": "Nowa wizyta"},
                     timeout=10,
                 )
+                response.raise_for_status()
 
             notification_providers.append(ntfy_callback)
         if "gi" in providers:
@@ -227,7 +232,7 @@ class LuxMedSniper:
             Notify.init("Luxmed Sniper")
             notification_providers.append(
                 lambda doctor_locator, appointment: Notify.Notification.new(
-                    self.config["gi"]["message_template"].format_map(vars(appointment)),
+                    self._format_message(self.config["gi"]["message_template"], doctor_locator, appointment),
                     None,
                 ).show(),
             )
@@ -236,7 +241,9 @@ class LuxMedSniper:
 
             notification_providers.append(
                 lambda doctor_locator, appointment: t_send(
-                    messages=[self.config["telegram"]["message_template"].format_map(vars(appointment))],
+                    messages=[
+                        self._format_message(self.config["telegram"]["message_template"], doctor_locator, appointment)
+                    ],
                     conf=self.config["telegram"]["tele_conf_path"],
                 ),
             )
@@ -244,7 +251,9 @@ class LuxMedSniper:
             audio_file = Path(self.config["sound"]["audio"])
 
             def cb(_, __):
-                subprocess.check_output(["/usr/bin/aplay", audio_file], shell=False, stderr=subprocess.STDOUT)  # noqa: S603
+                subprocess.check_output(
+                    ["/usr/bin/aplay", audio_file], shell=False, stderr=subprocess.STDOUT, timeout=30
+                )  # noqa: S603
 
             notification_providers.append(cb)
         if "console" in providers:
@@ -271,10 +280,12 @@ class LuxMedSniper:
             "login": luxmed.login,
             "password": luxmed.password,
         }
+        self.session.headers.pop("authorization-token", None)
         response = self.session.post(
             url=LuxMedSniper.LUXMED_LOGIN_URL,
             json=json_data,
             headers={"Content-Type": "application/json"},
+            timeout=self.DEFAULT_TIMEOUT,
         )
         logger.debug("Login response status: {}", response.status_code)
         if response.status_code != requests.codes["ok"]:
@@ -289,29 +300,83 @@ class LuxMedSniper:
         token = json.loads(response.text)["token"]
         self.session.headers["authorization-token"] = f"Bearer {token}"
 
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry_on_401: bool = True,
+        **kwargs: Any,
+    ) -> requests.Response:
+        kwargs.setdefault("timeout", self.DEFAULT_TIMEOUT)
+
+        for attempt in range(self.MAX_RETRIES):
+            response = self.session.request(method, url, **kwargs)
+
+            if response.status_code == 401 and retry_on_401:
+                logger.warning("Session expired (401 Unauthorized), re-authenticating...")
+                self._log_in()
+                return self._request(method, url, retry_on_401=False, **kwargs)
+
+            if response.status_code in (403, 429) or response.status_code >= 500:
+                if attempt < self.MAX_RETRIES - 1:
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after and retry_after.isdigit():
+                        wait_seconds = float(retry_after)
+                    else:
+                        wait_seconds = self.BACKOFF_BASE_SECONDS * (2**attempt) + random.uniform(0, 2.0)
+                    logger.warning(
+                        "Received HTTP {} from {}, backing off {:.1f}s (attempt {}/{})",
+                        response.status_code,
+                        url,
+                        wait_seconds,
+                        attempt + 1,
+                        self.MAX_RETRIES,
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+                response.raise_for_status()
+
+            response.raise_for_status()
+            return response
+
+        raise LuxmedSniperError(f"Request to {url} failed after {self.MAX_RETRIES} attempts")
+
     @staticmethod
     def _parse_visits_new_portal(data: requests.Response, doctor_locator_id: DoctorLocator) -> list[Appointment]:
         appointments = []
         content = data.json()
         for term_for_day in content["termsForService"]["termsForDays"]:
             for term in term_for_day["terms"]:
-                doctor = term["doctor"]
-                clinic_id = int(term["clinicGroupId"])
-                doctor_id = int(doctor["id"])
+                doctor = term.get("doctor") or {}
+                raw_doctor_id = doctor.get("id")
+                doctor_id = int(raw_doctor_id) if raw_doctor_id is not None else None
 
-                if doctor_locator_id.doctor_ids and doctor_id not in doctor_locator_id.doctor_ids:
+                clinic_id = term.get("clinicId")
+                clinic_group_id = term.get("clinicGroupId")
+                matched_clinic_ids = {int(cid) for cid in (clinic_id, clinic_group_id) if cid is not None}
+
+                if doctor_locator_id.doctor_ids and (
+                    doctor_id is None or doctor_id not in doctor_locator_id.doctor_ids
+                ):
                     continue
-                if doctor_locator_id.clinic_ids and clinic_id not in doctor_locator_id.clinic_ids:
+                if doctor_locator_id.clinic_ids and not matched_clinic_ids.intersection(doctor_locator_id.clinic_ids):
                     continue
+
+                name_parts = [
+                    str(part).strip()
+                    for part in (doctor.get("academicTitle"), doctor.get("firstName"), doctor.get("lastName"))
+                    if part
+                ]
+                doctor_name = " ".join(name_parts) if name_parts else "Brak lekarza"
+                resolved_clinic_id = int(clinic_id) if clinic_id is not None else int(clinic_group_id)
 
                 appointments.append(
                     Appointment(
-                        datetime.datetime.fromisoformat(term["dateTimeFrom"]).replace(
-                            tzinfo=ZoneInfo("Europe/Warsaw"),
-                        ),
-                        term["clinicId"],
+                        datetime.datetime.fromisoformat(term["dateTimeFrom"]).replace(tzinfo=WARSAW_TZ),
+                        resolved_clinic_id,
                         term["clinic"],
-                        f"{doctor['academicTitle']} {doctor['firstName']} {doctor['lastName']}",
+                        doctor_name,
                         term["serviceId"],
                     ),
                 )
@@ -321,14 +386,15 @@ class LuxMedSniper:
         logger.info(f"Get appointments for: {doctor_locator}")
 
         lookup_days = self.config["luxmedsniper"]["lookup_time_days"]
-        date_to = datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(days=lookup_days)
+        now = datetime.datetime.now(tz=WARSAW_TZ)
+        date_to = now + datetime.timedelta(days=lookup_days)
 
         params = {
             "searchPlace.id": doctor_locator.city_id,
             "searchPlace.type": 0,
             "serviceVariantId": doctor_locator.service_id.split(",")[0],
             "languageId": 10,
-            "searchDateFrom": datetime.datetime.now(tz=datetime.UTC).date().strftime("%Y-%m-%d"),
+            "searchDateFrom": now.strftime("%Y-%m-%d"),
             "searchDateTo": date_to.strftime("%Y-%m-%d"),
             "searchDatePreset": lookup_days,
             "delocalized": "false",
@@ -342,7 +408,7 @@ class LuxMedSniper:
 
         logger.debug("Parameters: {}", params)
 
-        response = self.session.get(url=LuxMedSniper.NEW_PORTAL_RESERVATION_URL, params=params)
+        response = self._request("GET", LuxMedSniper.NEW_PORTAL_RESERVATION_URL, params=params)
         logger.debug(response.text)
         return [
             *filter(
@@ -351,8 +417,21 @@ class LuxMedSniper:
             ),
         ]
 
+    def _get_notifydb_path(self) -> Path:
+        misc = self.config.get("misc", {})
+        raw_path = misc.get("notifydb") or misc.get("notifydb_template")
+        if not raw_path:
+            raise LuxmedSniperError("Missing misc.notifydb or misc.notifydb_template in configuration")
+
+        luxmed_cfg = self.config.get("luxmed", {})
+        login_value = luxmed_cfg.get("login") or luxmed_cfg.get("email") or ""
+        if "{email}" in raw_path or "{login}" in raw_path:
+            raw_path = raw_path.format(email=login_value, login=login_value)
+
+        return Path(raw_path).expanduser()
+
     def _add_to_database(self, appointment: Appointment) -> None:
-        path = Path(self.config["misc"]["notifydb"])
+        path = self._get_notifydb_path()
         if path.exists():
             try:
                 with path.open(encoding="utf-8") as f:
@@ -362,26 +441,18 @@ class LuxMedSniper:
         else:
             db = {}
 
-        # 2. Update DB 
-  		
+        # Update DB
         db_key = f"{appointment.service_id}_{appointment.clinic_id}_{appointment.DoctorName}"
         notifications = db.get(db_key, [])
         notifications.append(appointment.AppointmentDate.isoformat())
         db[db_key] = notifications
 
-        # class DateTimeEncoder(json.JSONEncoder):
-        #     def default(self, obj):
-        #         if isinstance(obj, datetime.datetime):
-        #             return obj.isoformat()
-        #         return super().default(obj)
-
-        # 3. Save back to JSON (atomic write)
+        # Save back to JSON
         with path.open("w", encoding="utf-8") as f:
-            # json.dump(db, f, cls=DateTimeEncoder, indent=2, ensure_ascii=False)
             json.dump(db, f, indent=2, ensure_ascii=False)
 
     def _is_already_known(self, appointment: Appointment) -> bool:
-        path = Path(self.config["misc"]["notifydb"])
+        path = self._get_notifydb_path()
 
         # If file doesn't exist → nothing known yet
         if not path.exists():
@@ -445,28 +516,31 @@ class LuxMedSniper:
                 logger.exception(f"Looking for appointments for {doctor_locator} failed, reason: {e}")
 
     def get_cities(self) -> list[dict]:
-        response = self.session.get(
-            url=LuxMedSniper.DICTIONARY_CITIES_URL,
+        response = self._request(
+            "GET",
+            LuxMedSniper.DICTIONARY_CITIES_URL,
             headers={"Content-Type": "application/json"},
         )
         return response.json()
 
     def get_services(self) -> list[dict]:
-        response = self.session.get(
-            url=LuxMedSniper.DICTIONARY_SERVICES_URL,
+        response = self._request(
+            "GET",
+            LuxMedSniper.DICTIONARY_SERVICES_URL,
             headers={"Content-Type": "application/json"},
         )
         return response.json()
 
     def get_facilities_and_doctors(self, city_id: int, service_variant_id: int) -> dict[str, Any]:
         params = {
-            'cityId': city_id,
-            'serviceVariantId': service_variant_id
+            "cityId": city_id,
+            "serviceVariantId": service_variant_id,
         }
-        response = self.session.get(
-            url=LuxMedSniper.DICTIONARY_FACILITIES_AND_DOCTORS,
-            params = params,
-            headers={"Content-Type": "application/json"}
+        response = self._request(
+            "GET",
+            LuxMedSniper.DICTIONARY_FACILITIES_AND_DOCTORS,
+            params=params,
+            headers={"Content-Type": "application/json"},
         )
         return response.json()
 
@@ -537,10 +611,9 @@ def dump_current_ids(config, city_wildcard: str | None, dump_ids_doctors: bool) 
     logger.info(f'Found: {len(services)} services')
     facilities_and_doctors = {}  # per city, per service
     for city in cities:
-        if city_wildcard is not None:
-            if not fnmatch(city['name'], city_wildcard):
-                logger.info(f'{city["name"]} - skipping facilities and doctors')
-                continue
+        if city_wildcard is not None and not fnmatch(city['name'], city_wildcard):
+            logger.info(f'{city["name"]} - skipping facilities and doctors')
+            continue
         if dump_ids_doctors is False:
             continue
         logger.info(f'{city["name"]} - looking for facilities and doctors')
@@ -553,17 +626,20 @@ def dump_current_ids(config, city_wildcard: str | None, dump_ids_doctors: bool) 
                 dict(id=d['id'], name=f'{d["academicTitle"]} {d["lastName"]} {d["firstName"]}')
                 for d in fac_and_doc['doctors']
             ]
+            time.sleep(random.uniform(0.5, 1.5))
 
-    json.dump(cities, open('luxmed-ids/ids-cities.json', 'w', encoding='utf-8'), indent=4, ensure_ascii=False)
-    json.dump(services, open('luxmed-ids/ids-services.json', 'w', encoding='utf-8'), indent=4, ensure_ascii=False)
-    json.dump(facilities_and_doctors, open('luxmed-ids/ids-facilities-doctors.json', 'w', encoding='utf-8'), indent=4, ensure_ascii=False)
+    with Path('luxmed-ids/ids-cities.json').open('w', encoding='utf-8') as f:
+        json.dump(cities, f, indent=4, ensure_ascii=False)
+    with Path('luxmed-ids/ids-services.json').open('w', encoding='utf-8') as f:
+        json.dump(services, f, indent=4, ensure_ascii=False)
+    with Path('luxmed-ids/ids-facilities-doctors.json').open('w', encoding='utf-8') as f:
+        json.dump(facilities_and_doctors, f, indent=4, ensure_ascii=False)
 
 
-def work(config: list[str]) -> None:
+def work(luxmed_sniper: LuxMedSniper) -> None:
     try:
-        luxmed_sniper = LuxMedSniper(config)
         luxmed_sniper.check()
-    except LuxmedSniperError as s:
+    except (LuxmedSniperError, requests.RequestException) as s:
         logger.exception(s)
 
 
@@ -596,12 +672,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.dump_ids is True:
-        logger.info(f'Dumping IDs')
+        logger.info("Dumping IDs")
         dump_current_ids(args.config, args.dump_ids_city, args.dump_ids_doctors)
     else:
-        logger.info(f'Start working every: {args.delay} s')
-        work(args.config)
-        schedule.every(args.delay).seconds.do(work, args.config)
+        jitter = max(1, int(args.delay * 0.1))
+        logger.info(f"Start working every: {args.delay}-{args.delay + jitter} s")
+        sniper = LuxMedSniper(args.config)
+        work(sniper)
+        schedule.every(args.delay).to(args.delay + jitter).seconds.do(work, sniper)
         try:
             while True:
                 schedule.run_pending()

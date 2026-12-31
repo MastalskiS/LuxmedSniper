@@ -15,6 +15,7 @@ from luxmed_sniper import (
     Luxmed,
     LuxMedSniper,
     LuxmedSniperError,
+    work,
 )
 
 
@@ -100,11 +101,9 @@ class TestConfigurationLoading:
         with pytest.raises(LuxmedSniperError, match="Conflict"):
             LuxMedSniper._load_configuration([str(file_a), str(file_b)])
 
-    @pytest.mark.xfail(strict=True, reason="Bug: default configuration_files uses tuple('luxmedSniper.yaml') splitting string into chars")
     def test_default_configuration_files_is_single_filename_tuple(self) -> None:
         default = inspect.signature(LuxMedSniper.__init__).parameters["configuration_files"].default
-        assert len(default) == 1
-        assert default[0].endswith(".yaml")
+        assert default == ("luxmed_sniper.yaml",)
 
 
 class TestNotifyDatabase:
@@ -117,13 +116,22 @@ class TestNotifyDatabase:
         sniper._add_to_database(appointment)
         assert sniper._is_already_known(appointment) is True
 
-    @pytest.mark.xfail(strict=True, reason="Bug: luxmed_sniper.yaml uses misc.notifydb_template while code reads misc.notifydb")
     def test_default_yaml_notifydb_template_supported(self, tmp_path: Path) -> None:
         config = yaml.safe_load(Path("luxmed_sniper.yaml").read_text(encoding="utf-8"))
+        config["luxmed"]["email"] = "jan@example.com"
         config["misc"]["notifydb_template"] = str(tmp_path / "notifications-{email}.db")
         sniper = _make_sniper_without_init(config)
 
-        assert sniper._is_already_known(_make_appointment()) is False
+        appointment = _make_appointment()
+        assert sniper._is_already_known(appointment) is False
+        sniper._add_to_database(appointment)
+        assert (tmp_path / "notifications-jan@example.com.db").exists()
+        assert sniper._is_already_known(appointment) is True
+
+    def test_missing_notifydb_config_raises_error(self) -> None:
+        sniper = _make_sniper_without_init({"misc": {}})
+        with pytest.raises(LuxmedSniperError, match="Missing misc.notifydb"):
+            sniper._get_notifydb_path()
 
 
 class TestNotificationFormatting:
@@ -135,7 +143,6 @@ class TestNotificationFormatting:
         )
         assert rendered.startswith("Pediatra - 2026-05-10 09:30:00+02:00 at LX Warszawa - Centrum - lek. Jan Kowalski")
 
-    @pytest.mark.xfail(strict=True, reason="Bug: pushover provider does not use _format_message, so {name} raises KeyError")
     def test_pushover_supports_locator_name_in_template(self) -> None:
         config = {
             "luxmedsniper": {"notification_provider": ["pushover"]},
@@ -155,8 +162,7 @@ class TestNotificationFormatting:
 
         assert "Pediatra" in mock_post.call_args.kwargs["data"]["message"]
 
-    @pytest.mark.xfail(strict=True, reason="Bug: ntfy provider does not use _format_message, so {name} raises KeyError")
-    def test_ntfy_supports_locator_name_in_template(self) -> None:
+    def test_ntfy_supports_locator_name_in_template_and_checks_status(self) -> None:
         config = {
             "luxmedsniper": {"notification_provider": ["ntfy"]},
             "ntfy": {
@@ -172,8 +178,8 @@ class TestNotificationFormatting:
             providers[0](_make_locator(), _make_appointment())
 
         assert "Pediatra" in mock_post.call_args.kwargs["data"]
+        mock_response.raise_for_status.assert_called_once()
 
-    @pytest.mark.xfail(strict=True, reason="Bug: slack provider calls .format(vars(appointment)) instead of _format_message")
     def test_slack_supports_template_formatting(self) -> None:
         config = {
             "luxmedsniper": {"notification_provider": ["slack"]},
@@ -193,6 +199,25 @@ class TestNotificationFormatting:
             providers[0](_make_locator(), _make_appointment())
 
         assert "Pediatra" in fake_client.chat_postMessage.call_args.kwargs["text"]
+
+    def test_telegram_supports_locator_name_in_template(self) -> None:
+        config = {
+            "luxmedsniper": {"notification_provider": ["telegram"]},
+            "telegram": {
+                "tele_conf_path": "telegram.conf",
+                "message_template": "{name} - {AppointmentDate} at {ClinicPublicName} - {DoctorName}",
+            },
+        }
+        fake_send = MagicMock()
+        fake_telegram_send = types.ModuleType("telegram_send")
+        fake_telegram_send.send = fake_send  # type: ignore[attr-defined]
+
+        sniper = _make_sniper_without_init(config)
+        with patch.dict(sys.modules, {"telegram_send": fake_telegram_send}):
+            providers = sniper._setup_providers()
+            providers[0](_make_locator(), _make_appointment())
+
+        assert "Pediatra" in fake_send.call_args.kwargs["messages"][0]
 
 
 class TestParseVisitsNewPortal:
@@ -244,7 +269,6 @@ class TestParseVisitsNewPortal:
         assert appointments[0].ClinicPublicName == "LX Warszawa - Centrum"
         assert appointments[0].service_id == 7409
 
-    @pytest.mark.xfail(strict=True, reason="Bug: visits without doctor (doctor.id is None) raise TypeError")
     def test_parses_visit_without_doctor_id(self) -> None:
         payload = {
             "termsForService": {
@@ -275,8 +299,8 @@ class TestParseVisitsNewPortal:
         appointments = LuxMedSniper._parse_visits_new_portal(response, _make_locator())
         assert len(appointments) == 1
         assert "None" not in appointments[0].DoctorName
+        assert appointments[0].DoctorName == "Brak lekarza"
 
-    @pytest.mark.xfail(strict=True, reason="Bug: visits with None doctor name parts produce 'None None None'")
     def test_parses_visit_with_none_doctor_name_fields(self) -> None:
         payload = {
             "termsForService": {
@@ -307,3 +331,68 @@ class TestParseVisitsNewPortal:
         appointments = LuxMedSniper._parse_visits_new_portal(response, _make_locator())
         assert len(appointments) == 1
         assert "None" not in appointments[0].DoctorName
+
+    def test_filters_by_clinic_id_as_well_as_clinic_group_id(self) -> None:
+        payload = {
+            "termsForService": {
+                "termsForDays": [
+                    {
+                        "terms": [
+                            {
+                                "dateTimeFrom": "2026-05-10T08:00:00",
+                                "clinicId": 100,
+                                "clinicGroupId": 10,
+                                "clinic": "LX Kraków - Wadowicka 8W",
+                                "serviceId": 9001,
+                                "doctor": None,
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        response = MagicMock()
+        response.json.return_value = payload
+
+        locator_by_clinic_id = DoctorLocator.model_validate({"id": "1*9001*100*-1", "name": "Krew"})
+        appointments = LuxMedSniper._parse_visits_new_portal(response, locator_by_clinic_id)
+        assert len(appointments) == 1
+        assert appointments[0].clinic_id == 100
+        assert appointments[0].DoctorName == "Brak lekarza"
+
+
+class TestHttpSessionAndRetries:
+    def test_request_reauthenticates_once_on_401(self) -> None:
+        sniper = _make_sniper_without_init({})
+        sniper.session = MagicMock()
+        sniper._log_in = MagicMock()
+
+        resp_401 = MagicMock(status_code=401, headers={})
+        resp_200 = MagicMock(status_code=200, headers={})
+        sniper.session.request.side_effect = [resp_401, resp_200]
+
+        result = sniper._request("GET", "https://example.test/terms")
+
+        assert result is resp_200
+        sniper._log_in.assert_called_once()
+        assert sniper.session.request.call_count == 2
+        assert sniper.session.request.call_args.kwargs["timeout"] == LuxMedSniper.DEFAULT_TIMEOUT
+
+    def test_request_backs_off_on_429_and_retries(self) -> None:
+        sniper = _make_sniper_without_init({})
+        sniper.session = MagicMock()
+
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "2"})
+        resp_200 = MagicMock(status_code=200, headers={})
+        sniper.session.request.side_effect = [resp_429, resp_200]
+
+        with patch("luxmed_sniper.time.sleep") as mock_sleep:
+            result = sniper._request("GET", "https://example.test/terms")
+
+        assert result is resp_200
+        mock_sleep.assert_called_once_with(2.0)
+
+    def test_work_reuses_existing_sniper_instance(self) -> None:
+        mock_sniper = MagicMock(spec=LuxMedSniper)
+        work(mock_sniper)
+        mock_sniper.check.assert_called_once()
